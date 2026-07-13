@@ -1,0 +1,23 @@
+# Project 3 — Network Graph Analysis + Fraud Detection
+# Install: pip install -r requirements.txt
+
+# Core data
+pandas>=2.0.0
+numpy>=1.24.0
+matplotlib>=3.7.0
+
+# Graph algorithms
+networkx>=3.1
+python-louvain>=0.16        # pip install python-louvain
+
+# Machine learning
+scikit-learn>=1.3.0
+
+# Explainability
+shap>=0.42.0
+
+# GNN (Part 4) — install separately
+# CPU: pip install torch torch-geometric
+# GPU: visit https://pytorch.org/get-started/locally
+torch>=2.0.0
+torch-geometric>=2.3.0

@@ -63,9 +63,14 @@ def explain_with_shap(rf_model, X, feature_names, n_samples=200):
 
         shap_values = explainer.shap_values(X_sample)
 
-        # shap_values is a list of 2 arrays: [class_0_shap, class_1_shap]
-        # We want class 1 (fraud)
-        shap_fraud = shap_values[1] if isinstance(shap_values, list) else shap_values
+        # Older SHAP: list [class_0, class_1]; newer SHAP: array (n, features, 2).
+        # Either way we want the fraud class (index 1).
+        if isinstance(shap_values, list):
+            shap_fraud = shap_values[1]
+        elif np.ndim(shap_values) == 3:
+            shap_fraud = shap_values[:, :, 1]
+        else:
+            shap_fraud = shap_values
 
         # Summary plot — overall feature importance by SHAP
         plt.figure(figsize=(10, 6))
@@ -94,7 +99,7 @@ def explain_single_transaction(explainer, X, shap_fraud, idx, feature_names):
     if explainer is None:
         return
 
-    shap_vals = shap_fraud[0]  # First sample
+    shap_vals = shap_fraud[idx]
     contributions = pd.DataFrame({
         'feature': feature_names,
         'shap_value': shap_vals,
@@ -142,6 +147,10 @@ def tune_threshold(results):
     print(f"{'Threshold':>10} {'Flagged':>10} {'True Fraud':>12} {'False Alarm':>12} {'Missed':>8} {'Precision':>10} {'Recall':>8}")
     print("-"*70)
 
+    # Thresholds are judged on held-out test accounts only
+    if 'split' in results.columns:
+        results = results[results['split'] == 'test']
+        print("(test accounts only)")
     y_true = results['isFraud']
     y_score = results['risk_score'] / 100  # normalize back to 0–1
 
@@ -351,8 +360,11 @@ def visualize_risk_dashboard(results):
     ax5.set_title("Detection Summary", color=text, fontsize=11, pad=8)
     ax5.axis('off')
 
-    flagged    = results['risk_tier'].isin(['CRITICAL', 'HIGH'])
-    true_fraud = results['isFraud'] == 1
+    # Confusion summary on held-out test accounts only
+    ev = results[results['split'] == 'test'] if 'split' in results.columns else results
+    ax5.set_title("Detection Summary (test accounts)", color=text, fontsize=11, pad=8)
+    flagged    = ev['risk_tier'].isin(['CRITICAL', 'HIGH'])
+    true_fraud = ev['isFraud'] == 1
     tp = (flagged & true_fraud).sum()
     fp = (flagged & ~true_fraud).sum()
     fn = (~flagged & true_fraud).sum()
@@ -486,16 +498,36 @@ if __name__ == "__main__":
         print("ERROR: Run 02_anomaly_and_ml.py first.")
         raise
 
-    # 1. Threshold analysis
+    # 1. SHAP explanations for the Part 2 Random Forest
+    try:
+        import joblib
+        bundle = joblib.load("rf_model.joblib")
+        sender = pd.read_csv("graph_metrics.csv").add_prefix('orig_').rename(columns={'orig_node': 'nameOrig'})
+        receiver = pd.read_csv("graph_metrics.csv").add_prefix('dest_').rename(columns={'dest_node': 'nameDest'})
+        X_all = (df.merge(sender, on='nameOrig', how='left')
+                   .merge(receiver, on='nameDest', how='left'))[bundle["features"]].fillna(0)
+        test_rows = np.where(results['split'] == 'test')[0] if 'split' in results.columns else np.arange(len(X_all))
+        X_test = X_all.iloc[test_rows].reset_index(drop=True)
+        explainer, shap_fraud, sample_idx = explain_with_shap(bundle["model"], X_test, bundle["features"])
+        if explainer is not None:
+            # Explain the highest-scoring sampled transaction
+            sampled_scores = results.iloc[test_rows].iloc[sample_idx]['risk_score'].values
+            k = int(np.argmax(sampled_scores))
+            explain_single_transaction(explainer, X_test.iloc[sample_idx].reset_index(drop=True),
+                                       shap_fraud, k, bundle["features"])
+    except FileNotFoundError:
+        print("rf_model.joblib not found — re-run 02_anomaly_and_ml.py to enable SHAP.")
+
+    # 2. Threshold analysis
     tune_threshold(results)
 
-    # 2. Alert report
+    # 3. Alert report
     critical_alerts = generate_alert_report(results)
 
-    # 3. Risk dashboard
+    # 4. Risk dashboard
     visualize_risk_dashboard(results)
 
-    # 4. Production checklist
+    # 5. Production checklist
     print_production_checklist()
 
     print("\n" + "="*55)

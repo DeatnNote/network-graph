@@ -21,6 +21,11 @@ import matplotlib.patches as mpatches
 import warnings
 import os
 
+# Columns derived from the fraud LABEL. They are saved in graph_metrics.csv for
+# analysis and for building node labels, but must NEVER be used as model inputs:
+# fraud_tx_count > 0 is exactly the definition of is_known_fraud.
+LABEL_COLUMNS = ['fraud_tx_count', 'is_known_fraud']
+
 warnings.filterwarnings("ignore")
 np.random.seed(42)
 
@@ -29,96 +34,150 @@ np.random.seed(42)
 # STEP 1 — Load or Generate Data
 # ─────────────────────────────────────────────────────────────
 
-def generate_sample_data(n_legit=800, n_fraud=200):
+def generate_sample_data(n_legit_accounts=1500, n_merchants=100, n_legit_tx=12000,
+                         n_rings=6, n_business_clusters=12, seed=42):
     """
-    Generates a realistic PaySim-like dataset when you don't
-    have the real Kaggle file yet.
+    Generates a PaySim-like dataset when you don't have the real Kaggle file.
+
+    This generator is deliberately NOT trivially separable. An earlier version
+    gave every fraud row a drained balance, a perfectly consistent destination
+    balance and an amount 10-100x larger than legit rows, so any model scored
+    AUC = 1.000. Here the classes overlap on every single feature:
+
+      - Amounts overlap: legit has a heavy tail of large business transfers;
+        fraud amounts are log-normal, not a uniform $5k-$100k band.
+      - Balance drains happen in both classes (more often in fraud).
+      - Balance-arithmetic errors (a real PaySim quirk) appear in both classes.
+      - Legit accounts live in tight "social" groups, and a few legit
+        "business clusters" (payroll / treasury) move large sums densely
+        among themselves — so ring-like structure is not fraud-only.
+      - Ring members also make ordinary, legit-labelled transactions
+        (camouflage), and some legit accounts unknowingly pay mule accounts.
+      - Fraud is spread over the whole time range, in per-ring bursts.
+
+    Results on this data are still SYNTHETIC — they show the pipeline works,
+    not how it would perform on real fraud. Use 05_elliptic_benchmark.py for
+    numbers on a real labelled transaction graph.
 
     PaySim columns:
-      step        — hour of simulation (1–743)
-      type        — PAYMENT, TRANSFER, CASH_OUT, DEBIT, CASH_IN
-      amount      — transaction amount in local currency
-      nameOrig    — sender account ID (e.g. C1234567890)
-      oldbalanceOrg   — sender balance before transaction
-      newbalanceOrig  — sender balance after transaction
-      nameDest    — receiver account ID (C or M prefix)
-      oldbalanceDest  — receiver balance before transaction
-      newbalanceDest  — receiver balance after transaction
-      isFraud     — 1 if this transaction is fraudulent
-      isFlaggedFraud  — 1 if system flagged it (rule-based)
+      step, type, amount, nameOrig, oldbalanceOrg, newbalanceOrig,
+      nameDest, oldbalanceDest, newbalanceDest, isFraud, isFlaggedFraud
     """
-    print("Generating sample PaySim-like dataset...")
+    print("Generating synthetic PaySim-like dataset (overlapping classes)...")
+    rng = np.random.default_rng(seed)
+
+    def acct(prefix="C"):
+        return f"{prefix}{rng.integers(1_000_000_000, 9_000_000_000)}"
+
+    legit_accounts = [acct() for _ in range(n_legit_accounts)]
+    merchants = [acct("M") for _ in range(n_merchants)]
+
+    # Legit social groups (families, small businesses) -> real triangles
+    groups, i = [], 0
+    while i < n_legit_accounts:
+        size = int(rng.integers(4, 12))
+        groups.append(legit_accounts[i:i + size])
+        i += size
+    group_of = {a: g for g in groups for a in g}
 
     rows = []
 
+    def add_tx(step, tx_type, amount, orig, dest, is_fraud, p_drain, p_error):
+        amount = float(round(max(amount, 1.0), 2))
+        if rng.random() < p_drain:
+            old_bal = amount                                   # sends everything
+        else:
+            old_bal = amount * rng.uniform(1.05, 6.0)
+        new_bal = old_bal - amount
+        old_dest = float(rng.uniform(0, 60000)) if dest.startswith("C") else 0.0
+        new_dest = old_dest + amount
+        if rng.random() < p_error:                             # PaySim-style bookkeeping gaps
+            if rng.random() < 0.5:
+                new_dest = old_dest
+            else:
+                new_bal = max(0.0, new_bal - rng.uniform(1, 500))
+        rows.append({
+            "step": int(step), "type": tx_type, "amount": amount,
+            "nameOrig": orig, "oldbalanceOrg": round(old_bal, 2),
+            "newbalanceOrig": round(new_bal, 2), "nameDest": dest,
+            "oldbalanceDest": round(old_dest, 2), "newbalanceDest": round(new_dest, 2),
+            "isFraud": int(is_fraud),
+            "isFlaggedFraud": int(is_fraud and amount > 200000),
+        })
+
+    def legit_amount(tx_type):
+        if tx_type == "TRANSFER" and rng.random() < 0.12:
+            return rng.lognormal(9.3, 0.9)                     # rent, invoices, car purchase
+        return rng.lognormal(6.3, 1.5)
+
+    # --- Fraud rings + mules (built first so legit traffic can touch them) ---
+    rings, mules_by_ring = [], []
+    for _ in range(n_rings):
+        rings.append([acct() for _ in range(int(rng.integers(5, 13)))])
+        mules_by_ring.append([acct() for _ in range(int(rng.integers(2, 5)))])
+    all_ring = [a for r in rings for a in r]
+    all_mules = [m for ms in mules_by_ring for m in ms]
+
     # --- Legitimate transactions ---
-    legit_accounts = [f"C{np.random.randint(1_000_000_000, 9_000_000_000, dtype=np.int64)}" for _ in range(150)]
-    merchant_accounts = [f"M{np.random.randint(1_000_000, 9_000_000, dtype=np.int64)}" for _ in range(30)]
-
-    for _ in range(n_legit):
-        tx_type = np.random.choice(
-            ["PAYMENT", "TRANSFER", "CASH_OUT", "CASH_IN"],
-            p=[0.5, 0.2, 0.2, 0.1]
-        )
-        amount = np.random.lognormal(mean=6, sigma=1.5)  # realistic distribution
-        orig = np.random.choice(legit_accounts)
-
+    for _ in range(n_legit_tx):
+        tx_type = rng.choice(["PAYMENT", "TRANSFER", "CASH_OUT", "CASH_IN"],
+                             p=[0.40, 0.30, 0.22, 0.08])
+        orig = rng.choice(legit_accounts)
         if tx_type == "PAYMENT":
-            dest = np.random.choice(merchant_accounts)
+            dest = rng.choice(merchants)
+        elif rng.random() < 0.7:
+            dest = rng.choice(group_of[orig])                  # within social group
+        elif rng.random() < 0.02:
+            dest = rng.choice(all_mules + all_ring)            # unwitting contact
         else:
-            dest = np.random.choice(legit_accounts)
+            dest = rng.choice(legit_accounts)
+        if dest == orig:
+            continue
+        add_tx(rng.integers(1, 744), tx_type, legit_amount(tx_type), orig, dest,
+               False, p_drain=0.10, p_error=0.25)
 
-        old_bal = np.random.uniform(amount, amount * 5)
-        rows.append({
-            "step": np.random.randint(1, 743),
-            "type": tx_type,
-            "amount": round(amount, 2),
-            "nameOrig": orig,
-            "oldbalanceOrg": round(old_bal, 2),
-            "newbalanceOrig": round(max(0, old_bal - amount), 2),
-            "nameDest": dest,
-            "oldbalanceDest": round(np.random.uniform(0, 50000), 2),
-            "newbalanceDest": round(np.random.uniform(0, 50000), 2),
-            "isFraud": 0,
-            "isFlaggedFraud": 0,
-        })
+    # --- Legit business clusters: dense, high-value, bursty — ring look-alikes ---
+    biz_groups = [g for g in groups if len(g) >= 5]
+    for g in rng.choice(len(biz_groups), size=min(n_business_clusters, len(biz_groups)), replace=False):
+        members = biz_groups[g]
+        start = int(rng.integers(1, 640))
+        for _ in range(int(rng.integers(30, 90))):
+            orig = rng.choice(members)
+            dest = rng.choice([m for m in members if m != orig])
+            add_tx(start + int(rng.integers(0, 100)), rng.choice(["TRANSFER", "CASH_OUT"], p=[0.7, 0.3]),
+                   rng.lognormal(8.4, 1.1), orig, dest, False, p_drain=0.30, p_error=0.30)
 
-    # --- Fraudulent ring transactions ---
-    # Fraud pattern: small set of accounts pass money in a ring,
-    # then cash out through mule accounts
-    fraud_ring_size = 8
-    fraud_ring = [f"C{np.random.randint(1_000_000_000, 9_000_000_000, dtype=np.int64)}" for _ in range(fraud_ring_size)]
-    mule_accounts = [f"C{np.random.randint(1_000_000_000, 9_000_000_000, dtype=np.int64)}" for _ in range(5)]
+    # --- Fraud: per-ring bursts of layering + cash-out, plus camouflage ---
+    for ring, mules in zip(rings, mules_by_ring):
+        start = int(rng.integers(1, 640))
+        n_tx = int(rng.integers(30, 80))
+        for _ in range(n_tx):
+            step = start + int(rng.integers(0, 100))
+            orig = rng.choice(ring)
+            if rng.random() < 0.45:
+                dest = rng.choice([a for a in ring if a != orig])   # layering
+                tx_type = "TRANSFER"
+            else:
+                dest = rng.choice(mules)                            # cash-out
+                tx_type = "CASH_OUT"
+            add_tx(step, tx_type, rng.lognormal(8.6, 1.1), orig, dest,
+                   True, p_drain=0.55, p_error=0.35)
+        # Camouflage: ring members behave normally some of the time
+        for member in ring:
+            for _ in range(int(rng.integers(3, 8))):
+                tx_type = rng.choice(["PAYMENT", "TRANSFER", "CASH_OUT"], p=[0.4, 0.35, 0.25])
+                dest = rng.choice(merchants) if tx_type == "PAYMENT" else rng.choice(legit_accounts)
+                add_tx(rng.integers(1, 744), tx_type, legit_amount(tx_type), member, dest,
+                       False, p_drain=0.10, p_error=0.25)
 
-    for _ in range(n_fraud):
-        # Ring internal transfer
-        if np.random.random() < 0.6:
-            orig = np.random.choice(fraud_ring)
-            dest = np.random.choice([a for a in fraud_ring if a != orig])
-            amount = np.random.uniform(5000, 50000)  # large suspicious amounts
-        else:
-            # Cash out via mule
-            orig = np.random.choice(fraud_ring)
-            dest = np.random.choice(mule_accounts)
-            amount = np.random.uniform(10000, 100000)
+    # Round amounts appear in both classes
+    df = pd.DataFrame(rows)
+    round_mask = rng.random(len(df)) < np.where(df["isFraud"] == 1, 0.10, 0.04)
+    df.loc[round_mask, "amount"] = (df.loc[round_mask, "amount"] / 1000).round().clip(lower=1) * 1000
 
-        old_bal = amount + np.random.uniform(0, 1000)
-        rows.append({
-            "step": np.random.randint(1, 200),  # clustered in time
-            "type": np.random.choice(["TRANSFER", "CASH_OUT"]),
-            "amount": round(amount, 2),
-            "nameOrig": orig,
-            "oldbalanceOrg": round(old_bal, 2),
-            "newbalanceOrig": 0.0,   # drains to zero — classic fraud signal
-            "nameDest": dest,
-            "oldbalanceDest": 0.0,
-            "newbalanceDest": round(amount, 2),
-            "isFraud": 1,
-            "isFlaggedFraud": 1 if amount > 200000 else 0,
-        })
-
-    df = pd.DataFrame(rows).sample(frac=1).reset_index(drop=True)
-    print(f"  Generated {len(df)} transactions ({df['isFraud'].sum()} fraud, {(~df['isFraud'].astype(bool)).sum()} legit)")
+    df = df.sample(frac=1, random_state=seed).reset_index(drop=True)
+    print(f"  Generated {len(df):,} transactions ({df['isFraud'].sum()} fraud, "
+          f"{(df['isFraud'] == 0).sum():,} legit) across {n_rings} rings")
     return df
 
 
@@ -592,7 +651,7 @@ def visualize_graph(G, partition, metrics_df, max_nodes=80):
 
 if __name__ == "__main__":
     # ── Change this path to your real PaySim CSV if you have it ──
-    PAYSIM_PATH = "PS_20174392719_1491204439457_log.csv"
+    PAYSIM_PATH = os.environ.get("PAYSIM_PATH", "PS_20174392719_1491204439457_log.csv")
 
     # 1. Load data
     df_raw = load_data(filepath=PAYSIM_PATH)

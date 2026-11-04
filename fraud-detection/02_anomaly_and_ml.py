@@ -24,15 +24,23 @@ import matplotlib.gridspec as gridspec
 import matplotlib.patches as mpatches
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import train_test_split, StratifiedKFold
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold, cross_val_predict
 from sklearn.metrics import (
     classification_report, confusion_matrix, roc_auc_score,
     precision_recall_curve, average_precision_score, roc_curve
 )
 from sklearn.pipeline import Pipeline
 import warnings
+import json
+import os
+import joblib
 import mlflow
 import mlflow.sklearn
+
+# Label-derived columns from Part 1 — never allowed as model inputs.
+# (orig_/dest_ prefixed versions are created by the merge below.)
+LABEL_COLUMNS = ['fraud_tx_count', 'is_known_fraud']
+LEAKY = {f"{p}{c}" for p in ("orig_", "dest_") for c in LABEL_COLUMNS} | {'isFlaggedFraud'}
 
 warnings.filterwarnings("ignore")
 np.random.seed(42)
@@ -117,8 +125,9 @@ def build_feature_matrix(df):
         'orig_betweenness',         # Is sender a bridge between communities?
         'orig_pagerank',            # Sender's overall network influence
         'orig_clustering',          # Are sender's connections interconnected?
-        'orig_fraud_tx_count',      # Known fraud transactions by sender
         'orig_balance_drains',      # How many times sender drained balance?
+        # NOTE: orig_fraud_tx_count was removed — it is computed from isFraud,
+        # so it hands the model the answer (that is why AUC was 1.000).
     ]
 
     # ── Group 3: Receiver graph features ──
@@ -128,7 +137,7 @@ def build_feature_matrix(df):
         'dest_betweenness',         # Receiver bridges communities?
         'dest_pagerank',            # Receiver's overall influence
         'dest_clustering',          # Receiver's neighborhood density
-        'dest_fraud_tx_count',      # Known fraud transactions at receiver
+        # dest_fraud_tx_count removed for the same reason (label leakage).
     ]
 
     # ── Combine all features ──
@@ -138,6 +147,9 @@ def build_feature_matrix(df):
 
     if missing:
         print(f"  Warning: {len(missing)} features not found, skipping: {missing[:3]}...")
+
+    leaked = [f for f in available if f in LEAKY]
+    assert not leaked, f"Label-derived features must not be used: {leaked}"
 
     X = df[available].copy()
     y = df['isFraud'].copy()
@@ -149,6 +161,28 @@ def build_feature_matrix(df):
     print(f"  Class balance: {y.sum()} fraud ({y.mean()*100:.1f}%) | {(y==0).sum()} legit")
 
     return X, y, available
+
+
+def make_account_split(df, y, test_size=0.2, seed=42):
+    """
+    Train/test split grouped by sender account.
+
+    A random row split puts the same account's transactions on both sides,
+    so the model can memorise accounts instead of learning fraud patterns.
+    Grouping by nameOrig keeps every sender wholly in train or wholly in test.
+    We retry seeds until the test side has a reasonable share of fraud.
+    """
+    groups = df['nameOrig'].values
+    for s in range(seed, seed + 50):
+        gss = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=s)
+        train_idx, test_idx = next(gss.split(df, y, groups))
+        share = y.iloc[test_idx].sum() / max(y.sum(), 1)
+        if 0.12 <= share <= 0.35:
+            break
+    print(f"\nAccount-grouped split: {len(train_idx):,} train rows / {len(test_idx):,} test rows")
+    print(f"  Test fraud rows: {int(y.iloc[test_idx].sum())} "
+          f"from {df.iloc[test_idx].loc[y.iloc[test_idx] == 1, 'nameOrig'].nunique()} sender accounts")
+    return train_idx, test_idx, groups
 
 
 # ─────────────────────────────────────────────────────────────
@@ -164,8 +198,9 @@ def rule_based_detection(df):
     - Rule 1: Balance drain + large amount = high risk
     - Rule 2: Balance error = data manipulation
     - Rule 3: Round amount + drain to zero
-    - Rule 4: Sender known fraud node
-    - Rule 5: Receiver known fraud node + high betweenness
+    - Rule 4: Sender sits in an unusually tight cluster (ring-like)
+    - Rule 5: Receiver is a high-betweenness customer account (mule-like)
+    (Rules 4-5 used to check 'known fraud' counts — i.e. the label itself.)
     """
     print("\nLayer 1: Rule-based detection...")
 
@@ -186,19 +221,16 @@ def rule_based_detection(df):
         (df.get('balance_drain', pd.Series(0, index=df.index)) == 1)
     ).astype(int)
 
-    # Rule 4: Sender is a known fraud node (from graph)
-    flags['rule_fraud_sender'] = (
-        df.get('orig_fraud_tx_count', pd.Series(0, index=df.index)) > 0
+    # Rule 4: Sender's neighbours are unusually interconnected (ring-like)
+    flags['rule_tight_cluster_sender'] = (
+        df['orig_clustering'] > df['orig_clustering'].quantile(0.95)
     ).astype(int)
 
-    # Rule 5: Receiver has high betweenness (money bridge) + fraud history
-    if 'dest_betweenness' in df.columns and 'dest_fraud_tx_count' in df.columns:
-        flags['rule_fraud_bridge_recv'] = (
-            (df['dest_betweenness'] > df['dest_betweenness'].quantile(0.9)) &
-            (df['dest_fraud_tx_count'] > 0)
-        ).astype(int)
-    else:
-        flags['rule_fraud_bridge_recv'] = 0
+    # Rule 5: Receiver is a customer account acting as a money bridge
+    flags['rule_bridge_recv'] = (
+        (df['dest_betweenness'] > df['dest_betweenness'].quantile(0.9)) &
+        (df['dest_is_customer'] == 1)
+    ).astype(int)
 
     # Aggregate: any flag triggered?
     flags['rule_any_flag'] = (flags.sum(axis=1) > 0).astype(int)
@@ -227,7 +259,7 @@ def rule_based_detection(df):
 # STEP 4 — Layer 2: Isolation Forest (Unsupervised Anomaly)
 # ─────────────────────────────────────────────────────────────
 
-def isolation_forest_detection(X, y):
+def isolation_forest_detection(X, y, train_idx, test_idx):
     """
     Isolation Forest — detects anomalies WITHOUT needing labels.
 
@@ -244,8 +276,9 @@ def isolation_forest_detection(X, y):
     print("\nLayer 2: Isolation Forest anomaly detection...")
 
     # Standardize features (important for distance-based algorithms)
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
+    # Fit scaler + model on TRAIN rows only, then score everything
+    scaler = StandardScaler().fit(X.iloc[train_idx])
+    X_scaled = scaler.transform(X)
 
     # Train the model
     # contamination = expected fraction of outliers (adjust based on your data)
@@ -258,36 +291,35 @@ def isolation_forest_detection(X, y):
     )
 
     # fit_predict returns: 1 = normal, -1 = anomaly
-    raw_pred = iso.fit_predict(X_scaled)
+    iso.fit(X_scaled[train_idx])
+    raw_pred = iso.predict(X_scaled)
     iso_pred = (raw_pred == -1).astype(int)  # convert to 0/1
 
     # Anomaly score: more negative = more anomalous
     iso_scores = -iso.score_samples(X_scaled)  # negate so higher = more suspicious
 
-    # Evaluate
-    tp = ((iso_pred == 1) & (y == 1)).sum()
-    fp = ((iso_pred == 1) & (y == 0)).sum()
-    fn = ((iso_pred == 0) & (y == 1)).sum()
+    # Evaluate on the held-out test accounts only
+    yt, pt = y.values[test_idx], iso_pred[test_idx]
+    tp = ((pt == 1) & (yt == 1)).sum()
+    fp = ((pt == 1) & (yt == 0)).sum()
+    fn = ((pt == 0) & (yt == 1)).sum()
 
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0
     recall    = tp / (tp + fn) if (tp + fn) > 0 else 0
 
-    print(f"  Flagged {iso_pred.sum()} anomalies")
-    print(f"  Precision: {precision:.3f} | Recall: {recall:.3f}")
+    auc = roc_auc_score(yt, iso_scores[test_idx])
+    ap = average_precision_score(yt, iso_scores[test_idx])
+    print(f"  Test: flagged {pt.sum()} | Precision: {precision:.3f} | Recall: {recall:.3f}")
+    print(f"  Test AUC-ROC: {auc:.3f} | AUC-PR: {ap:.3f}")
 
-    # Try AUC if we have labels
-    if y.sum() > 0:
-        auc = roc_auc_score(y, iso_scores)
-        print(f"  AUC-ROC: {auc:.3f}")
-
-    return iso_pred, iso_scores
+    return iso_pred, iso_scores, {"auc_roc": float(auc), "auc_pr": float(ap)}
 
 
 # ─────────────────────────────────────────────────────────────
 # STEP 5 — Layer 3: Random Forest (Supervised ML)
 # ─────────────────────────────────────────────────────────────
 
-def random_forest_detection(X, y):
+def random_forest_detection(X, y, groups, train_idx, test_idx):
     """
     Random Forest classifier — best accuracy when you have labels.
 
@@ -307,10 +339,10 @@ def random_forest_detection(X, y):
     """
     print("\nLayer 3: Random Forest classifier...")
 
-    # Stratified split: ensures both train and test have same fraud %
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
+    # Split by SENDER ACCOUNT (see make_account_split): no account's
+    # transactions appear in both train and test.
+    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+    y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
 
     print(f"  Train: {len(X_train):,} ({y_train.sum()} fraud)")
     print(f"  Test:  {len(X_test):,} ({y_test.sum()} fraud)")
@@ -377,15 +409,18 @@ def random_forest_detection(X, y):
 
         # 7. Log the trained model — can be loaded later with:
         #    model = mlflow.sklearn.load_model("runs:/<run_id>/model")
-        mlflow.sklearn.log_model(
-            sk_model=rf,
-            artifact_path="model",
-            registered_model_name="fraud_random_forest",
-        )
+        # Newer MLflow (3.x) serialises sklearn models with skops and needs the
+        # tree type marked as trusted; older MLflow uses artifact_path=.
+        try:
+            mlflow.sklearn.log_model(rf, name="model",
+                                     skops_trusted_types=["sklearn.tree._tree.Tree"])
+        except TypeError:
+            mlflow.sklearn.log_model(rf, artifact_path="model")
 
         # 8. Log dataset info as tags
         mlflow.set_tags({
-            "dataset":      "PaySim",
+            "dataset":      os.environ.get("DATASET_TAG", "synthetic-paysim-like"),
+            "split":        "grouped-by-sender-account",
             "model_type":   "RandomForestClassifier",
             "pipeline_step":"layer_3_supervised",
             "author":       "fraud-detection-pipeline",
@@ -404,17 +439,28 @@ def random_forest_detection(X, y):
         print(f"\n  Top 10 most important features:")
         print(importances.head(10).to_string(index=False))
 
-    # Get fraud probabilities for the FULL dataset
-    y_prob_full = rf.predict_proba(X)[:, 1]
+    # Scores for every row WITHOUT in-sample predictions:
+    #   test rows  -> the model above (never saw these accounts)
+    #   train rows -> out-of-fold predictions, folds grouped by account
+    y_prob_full = np.zeros(len(X))
+    y_prob_full[test_idx] = y_prob
+    cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
+    y_prob_full[train_idx] = cross_val_predict(
+        RandomForestClassifier(**rf_params), X_train, y_train,
+        groups=groups[train_idx], cv=cv, method="predict_proba")[:, 1]
 
-    return rf, y_prob_full, importances, (X_test, y_test, y_prob)
+    metrics = {"auc_roc": float(auc_roc), "auc_pr": float(auc_pr),
+               "precision@0.5": float(precision), "recall@0.5": float(recall),
+               "f1@0.5": float(f1), "n_test": int(len(y_test)),
+               "n_test_fraud": int(y_test.sum())}
+    return rf, y_prob_full, importances, (X_test, y_test, y_prob), metrics
 
 
 # ─────────────────────────────────────────────────────────────
 # STEP 6 — Combine into Final Risk Score
 # ─────────────────────────────────────────────────────────────
 
-def compute_risk_score(df, rule_flags, iso_scores, rf_scores):
+def compute_risk_score(df, rule_flags, iso_scores, rf_scores, test_idx):
     """
     Combines all 3 layers into a single interpretable risk score.
 
@@ -452,18 +498,21 @@ def compute_risk_score(df, rule_flags, iso_scores, rf_scores):
         if score >= 30: return "MEDIUM"
         return "LOW"
 
-    results = df[['nameOrig', 'nameDest', 'amount', 'type', 'isFraud']].copy()
+    results = df[['step', 'nameOrig', 'nameDest', 'amount', 'type', 'isFraud']].copy()
     results['rf_score']     = (rf_scores * 100).round(1)
     results['iso_score']    = (iso_norm * 100).round(1)
     results['rule_flags']   = rule_flags['rule_flag_count'].values
     results['risk_score']   = risk_score.round(1)
     results['risk_tier']    = [tier(s) for s in risk_score]
+    results['split']        = 'train_oof'
+    results.iloc[test_idx, results.columns.get_loc('split')] = 'test'
 
     print("\nRisk tier distribution:")
     print(results['risk_tier'].value_counts().to_string())
 
-    print("\nRisk score by actual fraud label:")
-    print(results.groupby('isFraud')['risk_score'].describe().round(2).to_string())
+    print("\nRisk score by actual fraud label (test accounts):")
+    print(results[results['split'] == 'test'].groupby('isFraud')['risk_score']
+          .describe().round(2).to_string())
 
     # Sample high-risk transactions
     critical = results[results['risk_tier'] == 'CRITICAL'].head(10)
@@ -505,10 +554,11 @@ def visualize_results(results, importances, eval_data):
     # ── 1. Risk Score Distribution ──
     ax1 = fig.add_subplot(gs[0, 0])
     ax1.set(**ax_style)
-    ax1.set_title("Risk Score Distribution", color=text_color, fontsize=12, pad=8)
+    ax1.set_title("Risk Score Distribution (test accounts)", color=text_color, fontsize=12, pad=8)
 
-    fraud_scores = results[results['isFraud'] == 1]['risk_score']
-    legit_scores = results[results['isFraud'] == 0]['risk_score']
+    test_rows = results[results['split'] == 'test']
+    fraud_scores = test_rows[test_rows['isFraud'] == 1]['risk_score']
+    legit_scores = test_rows[test_rows['isFraud'] == 0]['risk_score']
 
     bins = np.linspace(0, 100, 30)
     ax1.hist(legit_scores, bins=bins, alpha=0.7, color=legit_color,
@@ -535,9 +585,8 @@ def visualize_results(results, importances, eval_data):
     ax2.set_title("Top Feature Importances (Random Forest)", color=text_color, fontsize=12, pad=8)
 
     top_features = importances.head(12)
-    colors = [fraud_color if 'fraud' in f else
-              accent_color if 'betweenness' in f or 'pagerank' in f else
-              legit_color
+    colors = [accent_color if f.startswith(('orig_', 'dest_')) and f != 'dest_is_customer'
+              else legit_color
               for f in top_features['feature']]
 
     bars = ax2.barh(range(len(top_features)), top_features['importance'],
@@ -553,8 +602,7 @@ def visualize_results(results, importances, eval_data):
 
     # Color legend
     legend_elements = [
-        mpatches.Patch(color=fraud_color, label='Fraud history features'),
-        mpatches.Patch(color=accent_color, label='Graph centrality features'),
+        mpatches.Patch(color=accent_color, label='Account / graph features'),
         mpatches.Patch(color=legit_color, label='Transaction features'),
     ]
     ax2.legend(handles=legend_elements, fontsize=7, facecolor='#0d1520',
@@ -632,19 +680,38 @@ if __name__ == "__main__":
     # 2. Build feature matrix
     X, y, feature_names = build_feature_matrix(df)
 
-    # 3. Layer 1: Rule-based
+    # 3. Account-grouped train/test split (shared by every layer)
+    train_idx, test_idx, groups = make_account_split(df, y)
+
+    # 4. Layer 1: Rule-based (no training — evaluated on all rows)
     rule_flags = rule_based_detection(df)
 
-    # 4. Layer 2: Isolation Forest
-    iso_pred, iso_scores = isolation_forest_detection(X, y)
+    # 5. Layer 2: Isolation Forest (fit on train accounts)
+    iso_pred, iso_scores, iso_metrics = isolation_forest_detection(X, y, train_idx, test_idx)
 
-    # 5. Layer 3: Random Forest
-    rf_model, rf_scores, importances, eval_data = random_forest_detection(X, y)
+    # 6. Layer 3: Random Forest
+    rf_model, rf_scores, importances, eval_data, rf_metrics = random_forest_detection(
+        X, y, groups, train_idx, test_idx)
 
-    # 6. Combine into risk score
-    results = compute_risk_score(df, rule_flags, iso_scores, rf_scores)
+    # 7. Combine into risk score
+    results = compute_risk_score(df, rule_flags, iso_scores, rf_scores, test_idx)
+    combo_auc = roc_auc_score(y.iloc[test_idx], results['risk_score'].iloc[test_idx])
+    combo_ap = average_precision_score(y.iloc[test_idx], results['risk_score'].iloc[test_idx])
 
-    # 7. Visualize
+    # Save model + features so Part 3 can run SHAP
+    joblib.dump({"model": rf_model, "features": feature_names}, "rf_model.joblib")
+    os.makedirs("results", exist_ok=True)
+    with open("results/part2_metrics.json", "w") as f:
+        json.dump({
+            "split": "grouped by sender account, 80/20",
+            "fraud_rate_test": float(y.iloc[test_idx].mean()),
+            "isolation_forest": iso_metrics,
+            "random_forest": rf_metrics,
+            "combined_risk_score": {"auc_roc": float(combo_auc), "auc_pr": float(combo_ap)},
+        }, f, indent=2)
+    print("\nSaved: rf_model.joblib, results/part2_metrics.json")
+
+    # 8. Visualize
     visualize_results(results, importances, eval_data)
 
     # Save final results

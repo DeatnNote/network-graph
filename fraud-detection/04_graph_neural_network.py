@@ -32,6 +32,7 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import warnings
 import os
+import json
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import (
@@ -40,6 +41,8 @@ from sklearn.metrics import (
 )
 from sklearn.manifold import TSNE
 from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 
 warnings.filterwarnings("ignore")
 torch.manual_seed(42)
@@ -82,106 +85,10 @@ def load_graph_data():
         print(f"  Loaded {len(df):,} transactions")
         print(f"  Loaded {len(metrics_df):,} node metrics")
     except FileNotFoundError:
-        print("  Part 1 outputs not found — generating sample data...")
-        df, metrics_df = generate_fresh_data()
+        # (An older fallback generated node features directly from the label —
+        #  e.g. betweenness + 0.25 * is_fraud — which is pure leakage. Removed.)
+        raise SystemExit("Part 1 outputs not found — run 01_data_and_graph.py first.")
 
-    return df, metrics_df
-
-
-def generate_fresh_data():
-    """
-    Generates a self-contained sample dataset so Part 4
-    can run standalone without needing Parts 1–3.
-    """
-    np.random.seed(42)
-    n_nodes  = 120
-    n_legit  = 600
-    n_fraud  = 150
-
-    # Create accounts
-    accounts  = [f"C{10000 + i}" for i in range(n_nodes)]
-    merchants = [f"M{1000  + i}" for i in range(20)]
-    all_accts = accounts + merchants
-
-    # Fraud ring
-    ring = accounts[:10]
-    mules = accounts[10:15]
-
-    rows = []
-
-    # Legitimate transactions
-    for _ in range(n_legit):
-        src = np.random.choice(accounts[15:])
-        dst = np.random.choice(merchants + accounts[15:])
-        amt = np.random.lognormal(5.5, 1.2)
-        old = amt + np.random.uniform(100, 5000)
-        rows.append({
-            "step": np.random.randint(1, 500),
-            "nameOrig": src, "nameDest": dst,
-            "amount": round(amt, 2),
-            "oldbalanceOrg": round(old, 2),
-            "newbalanceOrig": round(old - amt, 2),
-            "oldbalanceDest": round(np.random.uniform(0, 10000), 2),
-            "newbalanceDest": round(np.random.uniform(0, 10000), 2),
-            "balance_drain": 0, "amount_ratio": amt / old,
-            "is_round_amount": 0, "dest_is_customer": 0,
-            "has_balance_error": 0, "error_orig": 0,
-            "error_dest": 0, "log_amount": np.log1p(amt),
-            "isFraud": 0,
-        })
-
-    # Fraud ring transactions
-    for _ in range(n_fraud):
-        if np.random.random() < 0.6:
-            src = np.random.choice(ring)
-            dst = np.random.choice([r for r in ring if r != src])
-        else:
-            src = np.random.choice(ring)
-            dst = np.random.choice(mules)
-        amt = np.random.uniform(5000, 80000)
-        rows.append({
-            "step": np.random.randint(1, 100),
-            "nameOrig": src, "nameDest": dst,
-            "amount": round(amt, 2),
-            "oldbalanceOrg": round(amt + 100, 2),
-            "newbalanceOrig": 0.0,
-            "oldbalanceDest": 0.0,
-            "newbalanceDest": round(amt, 2),
-            "balance_drain": 1, "amount_ratio": 0.99,
-            "is_round_amount": int(amt % 1000 == 0),
-            "dest_is_customer": 1, "has_balance_error": 1,
-            "error_orig": 100, "error_dest": 50,
-            "log_amount": np.log1p(amt),
-            "isFraud": 1,
-        })
-
-    df = pd.DataFrame(rows).sample(frac=1).reset_index(drop=True)
-
-    # Build mock metrics
-    node_ids = list(set(df['nameOrig'].tolist() + df['nameDest'].tolist()))
-    fraud_nodes = set(ring + mules)
-
-    metrics_records = []
-    for node in node_ids:
-        is_fraud = 1 if node in fraud_nodes else 0
-        metrics_records.append({
-            "node": node,
-            "in_degree_cent":  np.random.beta(2, 5) + is_fraud * 0.3,
-            "out_degree_cent": np.random.beta(2, 5) + is_fraud * 0.2,
-            "betweenness":     np.random.beta(1, 8) + is_fraud * 0.25,
-            "pagerank":        np.random.beta(2, 6) + is_fraud * 0.15,
-            "clustering":      np.random.beta(3, 4) + is_fraud * 0.35,
-            "total_sent":      np.random.uniform(0, 100000),
-            "total_received":  np.random.uniform(0, 100000),
-            "tx_count":        np.random.randint(1, 50),
-            "fraud_tx_count":  5 if is_fraud else 0,
-            "is_known_fraud":  is_fraud,
-            "account_type":    "customer",
-            "balance_drains":  3 if is_fraud else 0,
-        })
-
-    metrics_df = pd.DataFrame(metrics_records)
-    print(f"  Generated {len(df):,} transactions, {len(metrics_df):,} nodes")
     return df, metrics_df
 
 
@@ -189,7 +96,10 @@ def generate_fresh_data():
 # SECTION 2 — Convert to PyTorch Tensors
 # ─────────────────────────────────────────────────────────────
 
-def build_graph_tensors(df, metrics_df):
+LABEL_COLUMNS = ['fraud_tx_count', 'is_known_fraud']
+
+
+def build_graph_tensors(df, metrics_df, seed=42):
     """
     Converts the transaction graph into PyTorch tensors.
 
@@ -221,7 +131,8 @@ def build_graph_tensors(df, metrics_df):
 
     # ── Step 1: Node list and index mapping ──────────────────
     # Every unique account ID in the dataset gets an integer index
-    all_nodes = list(set(
+    # sorted() so node order — and therefore every split — is identical across runs
+    all_nodes = sorted(set(
         df['nameOrig'].tolist() + df['nameDest'].tolist()
     ))
     # Filter to only nodes that have metrics
@@ -238,9 +149,18 @@ def build_graph_tensors(df, metrics_df):
         'betweenness',       # Bridge position in network
         'pagerank',          # Network-wide influence score
         'clustering',        # How interconnected neighbors are
-        'fraud_tx_count',    # Known fraud transactions count
         'balance_drains',    # Times this account drained to zero
+        'log_total_sent',    # Volume features (label-free)
+        'log_total_received',
+        'tx_count',
     ]
+    # fraud_tx_count used to be in this list. It counts the node's labelled
+    # fraud transactions, so fraud_tx_count > 0  <=>  is_known_fraud == 1:
+    # the model was given the answer, which is why every GNN scored 1.000.
+    assert not set(feature_cols) & set(LABEL_COLUMNS), "label leakage"
+    metrics_df = metrics_df.copy()
+    metrics_df['log_total_sent'] = np.log1p(metrics_df['total_sent'])
+    metrics_df['log_total_received'] = np.log1p(metrics_df['total_received'])
 
     # Filter metrics to only nodes in our list, in the same order
     metrics_indexed = metrics_df.set_index('node').reindex(all_nodes)
@@ -252,6 +172,7 @@ def build_graph_tensors(df, metrics_df):
     # CRITICAL: GNNs are sensitive to feature scale, just like Isolation Forest
     scaler = StandardScaler()
     x_scaled = scaler.fit_transform(x_raw).astype(np.float32)
+    # (Scaling uses all nodes' features but no labels — standard transductive setup.)
 
     x = torch.tensor(x_scaled, dtype=torch.float)
     print(f"  Node features: {x.shape}  (nodes × features)")
@@ -261,7 +182,6 @@ def build_graph_tensors(df, metrics_df):
     edge_agg = df.groupby(['nameOrig', 'nameDest']).agg(
         total_amount=('amount', 'sum'),
         tx_count=('amount', 'count'),
-        fraud_count=('isFraud', 'sum'),
     ).reset_index()
 
     # Filter to edges where both endpoints are in our node list
@@ -283,12 +203,11 @@ def build_graph_tensors(df, metrics_df):
     )
 
     # ── Step 4: Edge features ────────────────────────────────
-    # Each edge carries 3 features
+    # Each edge carries 2 features (a per-edge fraud count was removed: label leakage)
     edge_attr = torch.tensor(
         np.column_stack([
             np.log1p(edge_agg['total_amount'].values),  # log transform amount
             edge_agg['tx_count'].values,                 # number of transactions
-            edge_agg['fraud_count'].values,              # how many were fraud
         ]),
         dtype=torch.float
     )
@@ -303,24 +222,28 @@ def build_graph_tensors(df, metrics_df):
     fraud_count = y.sum().item()
     print(f"  Fraud nodes: {fraud_count} ({fraud_count/n_nodes*100:.1f}%)")
 
-    # ── Step 6: Train/test split masks ──────────────────────
-    # We split nodes (not transactions) into train and test
-    # Stratified: same fraud % in train and test
+    # ── Step 6: Train / validation / test masks (60/20/20, stratified) ──
+    # Validation is used for early stopping; TEST is touched only once, at the end.
+    # (Previously early stopping watched the test set, which selects the best
+    #  epoch using test labels.)
     indices = np.arange(n_nodes)
     y_np = y.numpy()
 
-    train_idx, test_idx = train_test_split(
-        indices, test_size=0.2, stratify=y_np, random_state=42
-    )
+    train_idx, rest_idx = train_test_split(
+        indices, test_size=0.4, stratify=y_np, random_state=seed)
+    val_idx, test_idx = train_test_split(
+        rest_idx, test_size=0.5, stratify=y_np[rest_idx], random_state=seed)
 
-    # Boolean masks — True means "use this node for train/test"
     train_mask = torch.zeros(n_nodes, dtype=torch.bool)
+    val_mask   = torch.zeros(n_nodes, dtype=torch.bool)
     test_mask  = torch.zeros(n_nodes, dtype=torch.bool)
     train_mask[train_idx] = True
+    val_mask[val_idx]     = True
     test_mask[test_idx]   = True
 
-    print(f"  Train nodes: {train_mask.sum().item():,}")
-    print(f"  Test nodes:  {test_mask.sum().item():,}")
+    print(f"  Train / val / test nodes: {train_mask.sum().item():,} / "
+          f"{val_mask.sum().item():,} / {test_mask.sum().item():,} "
+          f"(fraud in test: {int(y[test_mask].sum())})")
 
     # ── Step 7: Package as PyG Data object (if available) ────
     if PYG_AVAILABLE:
@@ -330,6 +253,7 @@ def build_graph_tensors(df, metrics_df):
             edge_attr=edge_attr,
             y=y,
             train_mask=train_mask,
+            val_mask=val_mask,
             test_mask=test_mask,
         )
         # Add self-loops — each node can attend to its own features
@@ -340,7 +264,7 @@ def build_graph_tensors(df, metrics_df):
         # Fallback: plain dict for custom GNN
         data = {
             'x': x, 'edge_index': edge_index, 'edge_attr': edge_attr,
-            'y': y, 'train_mask': train_mask, 'test_mask': test_mask,
+            'y': y, 'train_mask': train_mask, 'val_mask': val_mask, 'test_mask': test_mask,
             'num_nodes': n_nodes,
         }
 
@@ -605,7 +529,7 @@ def get_class_weights(y, train_mask):
                          weight_fraud / total * 2], dtype=torch.float)
 
 
-def train_gnn(model, data, epochs=300, lr=0.005, patience=30):
+def train_gnn(model, data, epochs=300, lr=0.005, patience=30, verbose=True):
     """
     Trains the GNN with:
     - Weighted cross-entropy loss (handles class imbalance)
@@ -624,10 +548,10 @@ def train_gnn(model, data, epochs=300, lr=0.005, patience=30):
     # Get x and edge_index from data (handles both PyG and dict formats)
     if PYG_AVAILABLE and hasattr(data, 'x'):
         x, edge_index, y = data.x, data.edge_index, data.y
-        train_mask, test_mask = data.train_mask, data.test_mask
+        train_mask, val_mask = data.train_mask, data.val_mask
     else:
         x, edge_index, y = data['x'], data['edge_index'], data['y']
-        train_mask, test_mask = data['train_mask'], data['test_mask']
+        train_mask, val_mask = data['train_mask'], data['val_mask']
 
     # Class-weighted loss function
     class_weights = get_class_weights(y, train_mask)
@@ -670,7 +594,7 @@ def train_gnn(model, data, epochs=300, lr=0.005, patience=30):
         model.eval()
         with torch.no_grad():  # no gradient computation needed for eval
             out_eval  = model(x, edge_index)
-            val_loss  = criterion(out_eval[test_mask], y[test_mask])
+            val_loss  = criterion(out_eval[val_mask], y[val_mask])
             probs     = F.softmax(out_eval, dim=1)[:, 1]  # fraud probability
 
             # Compute AUC if we have both classes in the split
@@ -680,8 +604,8 @@ def train_gnn(model, data, epochs=300, lr=0.005, patience=30):
                     probs[train_mask].numpy()
                 )
                 val_auc = roc_auc_score(
-                    y[test_mask].numpy(),
-                    probs[test_mask].numpy()
+                    y[val_mask].numpy(),
+                    probs[val_mask].numpy()
                 )
             except ValueError:
                 train_auc = val_auc = 0.5
@@ -694,7 +618,7 @@ def train_gnn(model, data, epochs=300, lr=0.005, patience=30):
         history['val_auc'].append(val_auc)
 
         # Print progress every 50 epochs
-        if (epoch + 1) % 50 == 0:
+        if verbose and (epoch + 1) % 50 == 0:
             lr_now = optimizer.param_groups[0]['lr']
             print(f"  Epoch {epoch+1:3d} | "
                   f"Train Loss: {loss.item():.4f} | "
@@ -725,15 +649,16 @@ def train_gnn(model, data, epochs=300, lr=0.005, patience=30):
 # SECTION 5 — Evaluation
 # ─────────────────────────────────────────────────────────────
 
-def evaluate_model(model, data, model_name="GNN"):
+def evaluate_model(model, data, model_name="GNN", verbose=True):
     """
     Full evaluation of a trained GNN model.
     Reports the same metrics as Part 2 so we can compare
     directly against Random Forest.
     """
-    print(f"\n{'='*55}")
-    print(f"EVALUATING: {model_name}")
-    print(f"{'='*55}")
+    if verbose:
+        print(f"\n{'='*55}")
+        print(f"EVALUATING: {model_name}")
+        print(f"{'='*55}")
 
     if PYG_AVAILABLE and hasattr(data, 'x'):
         x, edge_index, y = data.x, data.edge_index, data.y
@@ -753,36 +678,70 @@ def evaluate_model(model, data, model_name="GNN"):
     prob_test = probs[test_mask].numpy()
     pred_test = preds[test_mask].numpy()
 
-    print(f"\n  Test set: {len(y_test)} nodes ({y_test.sum()} fraud)")
-    print(f"\n  Classification Report:")
-    print(classification_report(y_test, pred_test,
-                                target_names=['Legit', 'Fraud'],
-                                zero_division=0))
-
     try:
         auc_roc = roc_auc_score(y_test, prob_test)
         auc_pr  = average_precision_score(y_test, prob_test)
+    except ValueError:
+        auc_roc = auc_pr = float('nan')
+    from sklearn.metrics import f1_score
+    f1 = f1_score(y_test, pred_test, zero_division=0)
+
+    if verbose:
+        print(f"\n  Test set: {len(y_test)} nodes ({y_test.sum()} fraud)")
+        print(classification_report(y_test, pred_test,
+                                    target_names=['Legit', 'Fraud'], zero_division=0))
         print(f"  AUC-ROC  : {auc_roc:.4f}")
         print(f"  AUC-PR   : {auc_pr:.4f}")
-    except ValueError as e:
-        auc_roc = auc_pr = 0.0
-        print(f"  Could not compute AUC: {e}")
-
-    # Confusion matrix
-    cm = confusion_matrix(y_test, pred_test)
-    print(f"\n  Confusion Matrix:")
-    print(f"               Predicted Legit  Predicted Fraud")
-    print(f"  Actual Legit      {cm[0][0]:>8}         {cm[0][1]:>8}")
-    print(f"  Actual Fraud      {cm[1][0]:>8}         {cm[1][1]:>8}")
+        cm = confusion_matrix(y_test, pred_test, labels=[0, 1])
+        print(f"  Confusion matrix [[TN FP] [FN TP]]: {cm.tolist()}")
 
     return {
         'auc_roc': auc_roc,
         'auc_pr': auc_pr,
+        'f1': f1,
         'probs': probs.numpy(),       # full graph probabilities
         'preds': preds.numpy(),
         'y_test': y_test,
         'prob_test': prob_test,
     }
+
+
+def feature_only_baselines(data, seed):
+    """
+    The question a GNN has to answer: does message passing beat a model that
+    sees the SAME node features but no neighbours? We train Logistic Regression
+    and Random Forest on the train nodes and score the same test nodes.
+    """
+    x = (data.x if hasattr(data, 'x') else data['x']).numpy()
+    y = (data.y if hasattr(data, 'y') else data['y']).numpy()
+    tr = (data.train_mask if hasattr(data, 'train_mask') else data['train_mask']).numpy()
+    te = (data.test_mask if hasattr(data, 'test_mask') else data['test_mask']).numpy()
+    out = {}
+    for name, clf in {
+        "LogReg (no graph)": LogisticRegression(max_iter=2000, class_weight="balanced"),
+        "RandomForest (no graph)": RandomForestClassifier(
+            n_estimators=300, min_samples_leaf=2, class_weight="balanced",
+            random_state=seed, n_jobs=-1),
+    }.items():
+        clf.fit(x[tr], y[tr])
+        p = clf.predict_proba(x[te])[:, 1]
+        from sklearn.metrics import f1_score
+        out[name] = {"auc_roc": roc_auc_score(y[te], p),
+                     "auc_pr": average_precision_score(y[te], p),
+                     "f1": f1_score(y[te], (p >= 0.5).astype(int), zero_division=0)}
+    return out
+
+
+def summarize_runs(all_runs):
+    """mean ± std over seeds for every model."""
+    summary = {}
+    for name, runs in all_runs.items():
+        summary[name] = {
+            m: {"mean": float(np.nanmean([r[m] for r in runs])),
+                "std": float(np.nanstd([r[m] for r in runs]))}
+            for m in ("auc_roc", "auc_pr", "f1")
+        }
+    return summary
 
 
 def compare_models(results_dict):
@@ -793,11 +752,13 @@ def compare_models(results_dict):
     print(f"\n{'='*55}")
     print("MODEL COMPARISON")
     print(f"{'='*55}")
-    print(f"  {'Model':<20} {'AUC-ROC':>10} {'AUC-PR':>10}")
-    print(f"  {'-'*42}")
+    print(f"  {'Model':<26} {'AUC-ROC':>15} {'AUC-PR':>15} {'F1@0.5':>15}")
+    print(f"  {'-'*74}")
     for name, res in results_dict.items():
-        print(f"  {name:<20} {res['auc_roc']:>10.4f} {res['auc_pr']:>10.4f}")
-    print(f"\n  Note: AUC-PR more meaningful for imbalanced fraud data")
+        cells = [f"{res[m]['mean']:.3f} ± {res[m]['std']:.3f}" for m in ('auc_roc', 'auc_pr', 'f1')]
+        print(f"  {name:<26} {cells[0]:>15} {cells[1]:>15} {cells[2]:>15}")
+    print(f"\n  mean ± std over seeds (different train/val/test splits).")
+    print(f"  AUC-PR is the headline metric for imbalanced fraud data.")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -869,7 +830,7 @@ def visualize_embeddings(model, data, all_nodes, model_name="GraphSAGE"):
         spine.set_edgecolor('#1e2d40')
 
     ax1.text(0.02, 0.02,
-             "Tight red cluster = GNN learned fraud ring structure",
+             "Includes train nodes — a visual aid, not an evaluation",
              transform=ax1.transAxes, color='#334155', fontsize=8)
 
     # Right: color by account type / betweenness
@@ -1019,10 +980,14 @@ def integrate_gnn_scores(df, metrics_df, gnn_probs, node_to_idx,
     # Try to load existing risk scores from Part 2
     try:
         existing = pd.read_csv("fraud_risk_scores.csv")
-        merged = df.merge(
-            existing[['nameOrig', 'nameDest', 'rf_score', 'iso_score', 'rule_flags']],
-            on=['nameOrig', 'nameDest'], how='left'
-        ).fillna(0)
+        # Part 2 writes one row per transaction in the same order as
+        # preprocessed_transactions.csv, so align by position. (Merging on
+        # [nameOrig, nameDest] duplicated rows whenever a pair transacted twice.)
+        assert len(existing) == len(df), "re-run Part 2 after Part 1"
+        merged = df.reset_index(drop=True).copy()
+        for c in ['rf_score', 'iso_score', 'rule_flags', 'split']:
+            if c in existing.columns:
+                merged[c] = existing[c].values
 
         # New weighted combination with GNN
         merged['enhanced_risk_score'] = (
@@ -1033,11 +998,9 @@ def integrate_gnn_scores(df, metrics_df, gnn_probs, node_to_idx,
                     merged['rule_flags'].max().clip(1)) # Rules: 10%
         ) * 100
 
-        improvement = (
-            merged[merged['isFraud'] == 1]['enhanced_risk_score'].mean() -
-            merged[merged['isFraud'] == 1]['rf_score'].mean()
-        )
-        print(f"\n  Avg risk score improvement on fraud cases: +{improvement:.1f} points")
+        # No AUC is reported for the blend: GNN probabilities include nodes the
+        # GNN was trained on, so scoring the blend would be an in-sample number.
+        print("  Blend saved for the dashboard; it is NOT a held-out evaluation.")
         merged.to_csv("enhanced_risk_scores.csv", index=False)
         print("  Saved: enhanced_risk_scores.csv")
         return merged
@@ -1142,9 +1105,9 @@ def visualize_final_comparison(results_dict, histories):
     """
     print("\nGenerating final comparison chart...")
 
-    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    fig, axes = plt.subplots(1, 3, figsize=(20, 6), gridspec_kw={"width_ratios": [1.6, 1, 0.8]})
     fig.patch.set_facecolor('#0a0e17')
-    fig.suptitle("GNN Architecture Comparison — Fraud Detection",
+    fig.suptitle("GNN vs. Feature-Only Baselines — Fraud Detection (synthetic data)",
                  color='#94a3b8', fontsize=14, y=1.02)
 
     bg   = '#0d1520'
@@ -1157,20 +1120,23 @@ def visualize_final_comparison(results_dict, histories):
     # ── AUC comparison bars ──
     ax1 = axes[0]
     ax1.set_facecolor(bg)
-    ax1.set_title("AUC-ROC & AUC-PR", color=text, fontsize=11)
+    ax1.set_title("Test AUC-ROC & AUC-PR (mean ± std over seeds)", color=text, fontsize=11)
 
     x_pos  = np.arange(len(model_names))
     width  = 0.35
-    rocs   = [results_dict[m]['auc_roc'] for m in model_names]
-    prs    = [results_dict[m]['auc_pr']  for m in model_names]
+    rocs   = [results_dict[m]['auc_roc']['mean'] for m in model_names]
+    prs    = [results_dict[m]['auc_pr']['mean']  for m in model_names]
+    roc_sd = [results_dict[m]['auc_roc']['std'] for m in model_names]
+    pr_sd  = [results_dict[m]['auc_pr']['std']  for m in model_names]
 
-    bars1 = ax1.bar(x_pos - width/2, rocs, width,
+    bars1 = ax1.bar(x_pos - width/2, rocs, width, yerr=roc_sd, ecolor=text, capsize=3,
                     label='AUC-ROC', color='#3b82f6', alpha=0.85)
-    bars2 = ax1.bar(x_pos + width/2, prs, width,
+    bars2 = ax1.bar(x_pos + width/2, prs, width, yerr=pr_sd, ecolor=text, capsize=3,
                     label='AUC-PR',  color='#22c55e', alpha=0.85)
 
     ax1.set_xticks(x_pos)
-    ax1.set_xticklabels(model_names, color=text, fontsize=9)
+    ax1.set_xticklabels([m.replace(' (no graph)', '\n(no graph)') for m in model_names],
+                        color=text, fontsize=8)
     ax1.set_ylim([0, 1.1])
     ax1.set_ylabel("Score", color=text, fontsize=9)
     ax1.legend(fontsize=9, facecolor=bg, labelcolor=text, edgecolor=grid)
@@ -1178,9 +1144,9 @@ def visualize_final_comparison(results_dict, histories):
     for spine in ax1.spines.values(): spine.set_edgecolor(grid)
     ax1.grid(axis='y', color=grid, linewidth=0.5, alpha=0.5)
 
-    for bar in bars1:
+    for bar in bars2:
         ax1.text(bar.get_x() + bar.get_width()/2,
-                bar.get_height() + 0.01,
+                bar.get_height() + 0.04,
                 f'{bar.get_height():.3f}',
                 ha='center', va='bottom', color=text, fontsize=8)
 
@@ -1228,8 +1194,8 @@ def visualize_final_comparison(results_dict, histories):
         y_pos -= 0.28
 
     ax3.text(0.02, 0.04,
-             "Recommendation: Use GraphSAGE for production\n"
-             "(handles new accounts, scales to millions of nodes)",
+             "Synthetic data — compare against the no-graph\n"
+             "baselines before crediting message passing.",
              color='#475569', fontsize=8, transform=ax3.transAxes,
              style='italic')
 
@@ -1253,36 +1219,50 @@ if __name__ == "__main__":
     # 1. Load data
     df, metrics_df = load_graph_data()
 
-    # 2. Build tensors
-    data, node_to_idx, all_nodes, scaler = build_graph_tensors(df, metrics_df)
+    SEEDS = [0, 1, 2, 3, 4]
+    all_runs = {}
+    histories, trained_models = {}, {}
 
-    input_dim = (data.x if hasattr(data, 'x') else data['x']).shape[1]
+    for seed in SEEDS:
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        print(f"\n{'#'*55}\n# SEED {seed}\n{'#'*55}")
+        data, node_to_idx, all_nodes, scaler = build_graph_tensors(df, metrics_df, seed=seed)
+        input_dim = (data.x if hasattr(data, 'x') else data['x']).shape[1]
 
-    # 3. Train all 3 architectures
-    models_to_train = {
-        "GCN":        GCNFraud(input_dim),
-        "GraphSAGE":  GraphSAGEFraud(input_dim),
-        "GAT":        GATFraud(input_dim),
-    }
+        for name, res in feature_only_baselines(data, seed).items():
+            all_runs.setdefault(name, []).append(res)
 
-    trained_models = {}
-    histories      = {}
-    results        = {}
+        for name, model in {
+            "GCN":       GCNFraud(input_dim),
+            "GraphSAGE": GraphSAGEFraud(input_dim),
+            "GAT":       GATFraud(input_dim),
+        }.items():
+            trained, history = train_gnn(model, data, epochs=300, patience=30, verbose=(seed == SEEDS[0]))
+            res = evaluate_model(trained, data, model_name=name, verbose=(seed == SEEDS[0]))
+            all_runs.setdefault(name, []).append(res)
+            if seed == SEEDS[0]:
+                histories[name], trained_models[name] = history, (trained, data)
 
-    for name, model in models_to_train.items():
-        trained, history = train_gnn(model, data, epochs=300, patience=30)
-        trained_models[name] = trained
-        histories[name]      = history
-        results[name]        = evaluate_model(trained, data, model_name=name)
-
-    # 4. Compare all models
-    compare_models(results)
+    # 4. Compare all models (mean ± std over seeds)
+    summary = summarize_runs(all_runs)
+    compare_models(summary)
+    os.makedirs("results", exist_ok=True)
+    with open("results/gnn_results.json", "w") as f:
+        json.dump({"dataset": "synthetic (01_data_and_graph.py generator)",
+                   "n_nodes": int(len(all_nodes)),
+                   "n_fraud_nodes": int((data.y if hasattr(data, 'y') else data['y']).sum()),
+                   "split": "stratified node split 60/20/20, early stopping on val",
+                   "seeds": SEEDS, "results": summary}, f, indent=2)
+    print("  Saved: results/gnn_results.json")
+    results = {name: all_runs[name][0] for name in ("GCN", "GraphSAGE", "GAT")}
+    data = trained_models["GraphSAGE"][1]
 
     # 5. Visualize training history
     plot_training_history(histories)
 
     # 6. Best model embeddings (GraphSAGE is usually best)
-    best_model = trained_models["GraphSAGE"]
+    best_model = trained_models["GraphSAGE"][0]
     visualize_embeddings(best_model, data, all_nodes, model_name="GraphSAGE")
 
     # 7. Integrate into risk score
@@ -1293,7 +1273,7 @@ if __name__ == "__main__":
     temporal = detect_temporal_patterns(df)
 
     # 9. Final comparison chart
-    visualize_final_comparison(results, histories)
+    visualize_final_comparison(summary, histories)
 
     # Save best model
     torch.save(best_model.state_dict(), "graphsage_fraud_model.pt")
@@ -1309,5 +1289,4 @@ if __name__ == "__main__":
     print("  enhanced_risk_scores.csv    — RF + GNN combined scores")
     print("  temporal_features.csv       — Velocity-based features")
     print("  graphsage_fraud_model.pt    — Saved model weights")
-    print("\nNext step: deploy GraphSAGE as a REST API with FastAPI")
-    print("  See production checklist in Part 3 for full deployment guide")
+    print("\nFor results on a REAL transaction graph, run 05_elliptic_benchmark.py")
